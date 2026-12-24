@@ -53,6 +53,8 @@ def test_default_patterns_exclude_junk(path: str) -> None:
         "zig-cache/",
         ".zig-cache/",
         "zig-out/",
+        "_build/",
+        "_opam/",
         ".terraform/",
     ],
 )

@@ -176,7 +176,7 @@ def languages() -> str:
         "python": "Python", "go": "Go", "javascript": "JavaScript", "typescript": "TypeScript",
         "rust": "Rust", "c": "C", "cpp": "C++", "java": "Java", "ruby": "Ruby", "php": "PHP",
         "csharp": "C#", "kotlin": "Kotlin", "swift": "Swift", "objc": "Objective-C",
-        "bash": "Bash", "sql": "SQL", "dart": "Dart",
+        "bash": "Bash", "ocaml": "OCaml", "sql": "SQL", "dart": "Dart",
         "markdown": "Markdown", "rst": "reStructuredText", "toml": "TOML", "yaml": "YAML",
         "json": "JSON", "ini": "INI",
     }  # fmt: skip
@@ -400,13 +400,9 @@ def check_example(path: Path | None = None) -> list[str]:
     missing = [language for language in defaults if language not in languages]
     extra = [language for language in languages if language not in defaults]
     if missing:
-        problems.append(
-            f"{example.name}: missing default languages: {', '.join(missing)}"
-        )
+        problems.append(f"{example.name}: missing default languages: {', '.join(missing)}")
     if extra:
-        problems.append(
-            f"{example.name}: languages that are not defaults: {', '.join(extra)}"
-        )
+        problems.append(f"{example.name}: languages that are not defaults: {', '.join(extra)}")
     if not missing and not extra:
         problems.append(
             f"{example.name}: languages are out of order: "

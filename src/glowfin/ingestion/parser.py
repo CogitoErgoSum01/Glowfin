@@ -50,6 +50,8 @@ _GRAMMAR_MODULES: dict[str, tuple[str, str]] = {
     "swift": ("tree_sitter_swift", "language"),
     "objc": ("tree_sitter_objc", "language"),
     "bash": ("tree_sitter_bash", "language"),
+    "ocaml": ("tree_sitter_ocaml", "language_ocaml"),
+    "ocaml_interface": ("tree_sitter_ocaml", "language_ocaml_interface"),
     "dart": ("tree_sitter_dart", "language"),
 }
 
@@ -65,6 +67,9 @@ _JS_DEFINITIONS = {
     "enum_declaration": "enum",
     "internal_module": "namespace",
 }
+
+# What makes an OCaml `let` a function rather than a value.
+_OCAML_FUNCTION_PARTS = {"parameter", "fun_expression", "function_expression", "function_type"}
 
 # Per grammar: definition node type -> symbol kind. Other nodes are traversed to reach nested
 # definitions.
@@ -163,6 +168,16 @@ _DEFINITION_TYPES: dict[str, dict[str, str]] = {
         "method_definition": "method",
     },
     "bash": {"function_definition": "function"},
+    "ocaml": {
+        "let_binding": "function",
+        "external": "function",
+        "type_binding": "type",
+        "module_binding": "module",
+        "module_type_definition": "interface",
+        "class_binding": "class",
+        "method_definition": "method",
+    },
+    "ocaml_interface": {"type_binding": "type", "module_binding": "module"},
     "dart": {
         "class_definition": "class",
         "mixin_declaration": "class",
@@ -197,6 +212,7 @@ _CALL_TYPES: dict[str, set[str]] = {
     "swift": {"call_expression"},
     "objc": {"call_expression", "message_expression"},
     "bash": {"command"},
+    "ocaml": {"application_expression", "infix_expression"},
     "dart": {"selector"},
 }
 
@@ -248,6 +264,9 @@ class Import:
     name: str
     module: str
     original: str = ""
+    # The lines an OCaml `open` is in effect on.
+    start: int = 0
+    end: int = 0
 
 
 @dataclass
@@ -280,6 +299,8 @@ def grammar_for(language: str, path: str = "") -> str:
     """The grammar to parse ``path`` with: TSX files need the TSX flavour of TypeScript."""
     if language == "typescript" and path.endswith(".tsx"):
         return "tsx"
+    if language == "ocaml" and path.endswith(".mli"):
+        return "ocaml_interface"
     return language
 
 
@@ -387,6 +408,8 @@ class _Extractor:
         if grammar in {"c", "cpp", "objc"} and kind in {"preproc_def", "preproc_function_def"}:
             name = node.child_by_field_name("name")
             return [name] if name is not None else []
+        if grammar == "ocaml_interface" and kind in {"value_specification", "external"}:
+            return [n for n in node.named_children if n.type == "value_name"]
         return []
 
     # --- traversal ------------------------------------------------------------------------
@@ -439,6 +462,8 @@ class _Extractor:
         kind = self.definition_types.get(node.type)
         if kind is None:
             return self._function_variable(node, parent)
+        if self.language == "ocaml":
+            return self._ocaml_definition(node, kind, parent)
         if self.grammar == "objc" and node.type == "function_definition":
             body = node.child_by_field_name("body")
             header = (
@@ -472,6 +497,26 @@ class _Extractor:
         definition = self._make(node, node, name or "<anonymous>", kind, parent)
         if node.type == "method_declaration" and self.grammar == "go":
             definition.parent = self._go_receiver(node)  # `func (c *Command) Run()`: Command.Run
+        return definition, node
+
+    def _ocaml_definition(
+        self, node: Node, kind: str, parent: Definition | None
+    ) -> tuple[Definition, Node] | None:
+        """A named OCaml binding, or ``None`` for a plain value or a local ``let ... in``."""
+        parts = node.named_children
+        name = next((c for c in parts if c.type.endswith(("_name", "type_constructor"))), None)
+        holder = node.parent
+        if name is None or holder is None:
+            return None
+        if node.type == "let_binding" and (
+            (holder.parent is not None and holder.parent.type == "let_expression")
+            or not any(c.type in _OCAML_FUNCTION_PARTS for c in parts)
+        ):
+            return None
+        # `let f = ... and g = ...` is one node: the first binding takes `let` and its comment.
+        first = node.type.endswith("_binding") and holder.named_children[0] == node
+        definition = self._make(holder if first else node, node, self._text(name), kind, parent)
+        definition.end_line = node.end_point[0] + 1
         return definition, node
 
     def _go_receiver(self, node: Node) -> str:
@@ -666,6 +711,8 @@ class _Extractor:
     # --- references and imports -----------------------------------------------------------
 
     def _reference(self, node: Node) -> None:
+        if self.language == "ocaml":
+            return self._ocaml_reference(node)
         if self.grammar == "dart":
             if not any(c.type == "argument_part" for c in node.named_children):
                 return  # skip `.field` or `[index]` selectors
@@ -714,6 +761,56 @@ class _Extractor:
         name, qualifier = self._callee_parts(callee, node)
         if name:
             self.references.append(Reference(name, qualifier, node.start_point[0] + 1))
+
+    def _ocaml_reference(self, node: Node) -> None:
+        """``f x``, ``Foo.f x``, ``obj#f x``, ``x |> f`` and ``f @@ x``."""
+        operator = self._text(node.child_by_field_name("operator"))
+        side = {"": "function", "|>": "right", "@@": "left"}.get(operator, "")
+        callee = node.child_by_field_name(side)
+        if callee is None or callee.type not in {"value_path", "method_invocation"}:
+            return
+        if callee.type == "method_invocation":
+            name = self._text(callee.child_by_field_name("method"))
+            qualifier = self._text(callee.child_by_field_name("object")).rpartition(".")[2]
+            if qualifier == self._ocaml_self(node):
+                qualifier = "self"
+        else:
+            qualifier, _, name = self._text(callee).rpartition(".")
+            if self._ocaml_local(node, qualifier.split(".")[0] or name):
+                return  # a parameter or a local name, so not a definition the table knows
+        self.references.append(Reference(name, qualifier[:80], callee.start_point[0] + 1))
+
+    def _ocaml_self(self, node: Node) -> str:
+        """What the object around ``node`` calls itself: ``this`` in ``object (this) ... end``."""
+        scope = node.parent
+        while scope is not None and scope.type != "object_expression":
+            scope = scope.parent
+        return self._text(scope.child_by_field_name("self")) if scope is not None else ""
+
+    def _ocaml_local(self, node: Node, name: str) -> bool:
+        """Whether a parameter, a functor's parameter, a ``match`` case or a ``let ... in`` around
+        ``node`` binds ``name``."""
+        inner, scope = node, node.parent
+        while scope is not None:
+            binders: list[Node | None] = []
+            if scope.type == "match_case":
+                binders = [scope.child_by_field_name("pattern")]
+            elif scope.type == "let_expression":
+                let = scope.named_children[0]
+                # `let f = f x in`: the second `f` is the one outside, unless it's `let rec`.
+                if let != inner or any(c.type == "rec" for c in let.children):
+                    binders = [
+                        b if b.type == "module_binding" else b.child_by_field_name("pattern")
+                        for b in let.named_children
+                    ]
+            elif scope.type not in {"structure", "compilation_unit"}:
+                binders = [c for c in scope.named_children if c.type.endswith("parameter")]
+            if any(
+                name == self._text(n) for b in binders if b is not None for n in _ocaml_names(b)
+            ):
+                return True
+            inner, scope = scope, scope.parent
+        return False
 
     def _callee_parts(self, callee: Node, call: Node) -> tuple[str, str]:
         if call.type == "message_expression":
@@ -767,6 +864,9 @@ class _Extractor:
             "import_from_statement",
             "import_spec",
             "import_declaration",
+            "open_module",
+            "include_module",
+            "local_open_expression",
         }
 
     def _import(self, node: Node) -> None:
@@ -774,6 +874,14 @@ class _Extractor:
             self._python_import(node)
         elif self.grammar in {"javascript", "typescript", "tsx"}:
             self._js_import(node)
+        elif self.language == "ocaml":  # `open` or `include Foo`, `let open Foo in`, `Foo.(...)`
+            opened = next((c for c in node.named_children if c.type == "module_path"), None)
+            module = self._text(opened)
+            if module and not self._ocaml_local(node, module.split(".")[0]):
+                # In effect from here to the end of what holds it, so the lines are kept.
+                scope = node if node.type == "local_open_expression" else node.parent or node
+                start, end = node.start_point[0] + 1, scope.end_point[0] + 1
+                self.imports.append(Import(module, module, "*", start, end))
         elif node.type == "import_spec":  # Go
             path = node.child_by_field_name("path")
             alias = node.child_by_field_name("name")
@@ -861,6 +969,23 @@ class _Extractor:
         if node is None:
             return ""
         return self.source[node.start_byte : node.end_byte].decode("utf-8", errors="replace")
+
+
+def _ocaml_names(pattern: Node) -> Iterator[Node]:
+    """The names an OCaml pattern or parameter binds, without its types, labels and defaults."""
+    inner = pattern.child_by_field_name("pattern")
+    if pattern.type in {"value_name", "value_pattern"}:
+        yield pattern
+    elif pattern.type in {"module_parameter", "package_pattern", "module_binding"}:
+        yield from pattern.named_children[:1]  # none in `module F () = ...`
+    elif pattern.type == "field_pattern" and inner is None:  # `{name}` is `{name = name}`
+        for path in pattern.named_children[:1]:
+            yield from path.named_children[-1:]
+    elif pattern.type in {"parameter", "field_pattern"} and inner is not None:
+        yield from _ocaml_names(inner)
+    else:
+        for child in pattern.named_children:
+            yield from _ocaml_names(child)
 
 
 def _find_declarator_identifier(node: Node) -> Node | None:

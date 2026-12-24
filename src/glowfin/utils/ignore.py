@@ -58,6 +58,8 @@ DEFAULT_PATTERNS: tuple[str, ...] = (
     "zig-cache/",
     ".zig-cache/",
     "zig-out/",
+    "_build/",
+    "_opam/",
     "*.egg-info/",
     # Caches
     "__pycache__/",

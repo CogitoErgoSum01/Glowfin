@@ -51,7 +51,10 @@ _DOC_TREE_RE = re.compile(r"^(?:docs?|documentation|website)/")
 
 _DOC_SUFFIXES = frozenset({"md", "mdx", "markdown", "rst", "adoc", "asciidoc", "txt"})
 _CODE_SUFFIXES = frozenset(
-    "py go rs js jsx mjs cjs ts tsx java kt rb php cs c h cc cpp hpp swift scala sh dart m".split()
+    (
+        "py go rs js jsx mjs cjs ts tsx java kt rb php cs c h cc cpp hpp swift scala sh dart m "
+        "ml mli"
+    ).split()
 )
 _MIN_DOC_FILES = 5
 
@@ -245,7 +248,7 @@ def rank_anchor_hits(
     rare = rare_anchors(anchors, counts)
 
     def key(chunk: IndexChunk) -> tuple[int, int, int, int]:
-        code = "\n".join(code_lines(chunk.body.splitlines()))
+        code = "\n".join(code_lines(chunk.body.splitlines(), chunk.language))
         used = _without_strings(code, chunk.language)
         return (
             -sum((a in used) if _IDENTIFIER_RE.fullmatch(a) else (a in code) for a in rare),
@@ -262,11 +265,11 @@ def _without_strings(code: str, language: str) -> str:
     return code if language == "rust" else _SINGLE_QUOTED_RE.sub("''", code)
 
 
-def code_lines(lines: Sequence[str]) -> list[str]:
-    """``lines`` without comments and docstrings (``#``, ``//``, ``/* */``, triple quotes)."""
-    return [
-        line for line, prose in zip(lines, documentation_lines(lines), strict=True) if not prose
-    ]
+def code_lines(lines: Sequence[str], language: str = "") -> list[str]:
+    """``lines`` without comments and docstrings (``#``, ``//``, ``/* */``, triple quotes and, in
+    OCaml, ``(* *)``)."""
+    flags = documentation_lines(lines, language)
+    return [line for line, prose in zip(lines, flags, strict=True) if not prose]
 
 
 def lines_around(chunk: IndexChunk, line: int, count: int) -> IndexChunk:

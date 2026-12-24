@@ -116,6 +116,7 @@ class IndexConfig(BaseModel):
             "swift",
             "objc",
             "bash",
+            "ocaml",
             "sql",
             "dart",
         ]

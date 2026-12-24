@@ -323,6 +323,68 @@ impl Trait for &'static [u8] {
     assert not any(n.startswith(("<anonymous>", "Display", "From")) for n in names)
 
 
+def test_ocaml_definitions_and_calls(parser: TreeSitterParser) -> None:
+    source = """\
+open Util
+(** Counts down. *)
+let rec even = function
+  | 0 -> true
+  | n -> odd (n - 1)
+and odd n = even (n - 1)
+let limit = 5
+let apply f x =
+  let loop y = f y in
+  loop x |> Files.save ~mode:1
+module Inner = struct
+  let run' : int -> int = fun x -> apply succ x
+end
+type t = A | B
+let () = print_int @@ even limit
+"""
+    parsed = parser.parse_file("a.ml", source, "ocaml")
+    spans = {d.qualified_name: (d.kind, d.start_line, d.end_line) for d in parsed.walk()}
+    assert spans == {
+        "even": ("function", 2, 5),  # with its comment; its cases are one definition
+        "odd": ("function", 6, 6),
+        "apply": ("function", 8, 10),  # `loop` is local to it
+        "Inner": ("module", 11, 13),
+        "Inner.run'": ("function", 12, 12),
+        "t": ("type", 14, 14),
+    }
+    calls = {(r.qualifier, r.name) for r in parsed.references}
+    assert calls == {("", "odd"), ("", "even"), ("Files", "save"), ("", "apply"), ("", "print_int")}
+    assert [(i.name, i.start, i.end) for i in parsed.imports] == [("Util", 1, 16)]
+
+    interface = parser.parse_file("a.mli", "val save : int -> unit\ntype t\n", "ocaml")
+    assert set(_defs(interface)) == {"t"}
+    assert interface.module_names == [(1, "save")]
+
+
+@pytest.mark.parametrize(
+    ("source", "called"),
+    [
+        ("let f (x : run) = run x", True),  # a type
+        ("let f ~run:x = run x", True),  # a label
+        ("let f ?(x = run 1) = x", True),  # a default
+        ("let f x = let run = run x in x", True),  # the one outside
+        ("module F () = struct let f x = run x end", True),
+        ("let f ?(run = g) x = run x", False),
+        ("let f {run} x = run x", False),
+        ("let f x = let a = 1 and run = g in run x", False),
+        ("let f x = let rec run y = run y in x", False),
+        ("let f = function Some {at = run} -> run 1 | None -> ()", False),
+        ("module F (M : S) = struct let f x = M.run x end", False),
+        ("let f (module M : S) x = M.run x", False),
+        ("let f x = let module M = N in M.run x", False),
+    ],
+)
+def test_ocaml_calls_to_local_names_are_left_out(
+    parser: TreeSitterParser, source: str, called: bool
+) -> None:
+    parsed = parser.parse_file("a.ml", source, "ocaml")
+    assert ("run" in {r.name for r in parsed.references}) is called
+
+
 def test_dart_definitions_and_calls(parser: TreeSitterParser) -> None:
     source = """\
 class MyWidget {

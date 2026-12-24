@@ -43,6 +43,10 @@ CREATE TABLE IF NOT EXISTS imports (
     file TEXT NOT NULL, name TEXT NOT NULL, module TEXT NOT NULL, original TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file);
+CREATE TABLE IF NOT EXISTS opens (
+    file TEXT NOT NULL, module TEXT NOT NULL, start INTEGER NOT NULL, end_line INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_opens_file ON opens(file);
 """
 
 _SELF_NAMES = frozenset({"self", "this", "cls", "super", "static", "Self"})
@@ -170,6 +174,7 @@ class FileSymbols:
     defs: list[DefRow] = field(default_factory=list)
     refs: list[RefRow] = field(default_factory=list)
     imports: list[tuple[str, str, str]] = field(default_factory=list)  # (name, module, original)
+    opens: list[tuple[str, int, int]] = field(default_factory=list)  # OCaml: (module, start, end)
 
 
 def normalise(name: str) -> str:
@@ -197,12 +202,13 @@ class SymbolStore:
 
     def reset(self) -> None:
         with self._connect() as conn:
-            conn.executescript("DELETE FROM defs; DELETE FROM refs; DELETE FROM imports;")
+            for table in ("defs", "refs", "imports", "opens"):
+                conn.execute(f"DELETE FROM {table}")  # noqa: S608
 
     def delete_files(self, paths: Iterable[str]) -> None:
         rows = [(p,) for p in paths]
         with self._connect() as conn:
-            for table in ("defs", "refs", "imports"):
+            for table in ("defs", "refs", "imports", "opens"):
                 conn.executemany(f"DELETE FROM {table} WHERE file = ?", rows)  # noqa: S608
 
     def replace_files(self, files: list[FileSymbols]) -> None:
@@ -225,13 +231,18 @@ class SymbolStore:
                 "INSERT INTO imports VALUES (?, ?, ?, ?)",
                 [(f.path, *imp) for f in files for imp in f.imports],
             )
+            conn.executemany(
+                "INSERT INTO opens VALUES (?, ?, ?, ?)",
+                [(f.path, *opened) for f in files for opened in f.opens],
+            )
 
     def load(self) -> SymbolTable:
         with self._connect() as conn:
             defs = [DefRow(*row) for row in conn.execute("SELECT * FROM defs")]
             refs = [RefRow(*row) for row in conn.execute("SELECT * FROM refs")]
             imports = list(conn.execute("SELECT file, name, module, original FROM imports"))
-        return SymbolTable(defs, refs, imports)
+            opens = list(conn.execute("SELECT * FROM opens"))
+        return SymbolTable(defs, refs, imports, opens)
 
 
 class SymbolTable:
@@ -242,6 +253,7 @@ class SymbolTable:
         defs: list[DefRow],
         refs: list[RefRow],
         imports: Iterable[tuple[str, str, str, str]],
+        opens: Iterable[tuple[str, str, int, int]] = (),
     ) -> None:
         self.defs = defs
         self.refs = refs
@@ -266,6 +278,9 @@ class SymbolTable:
         self.imports: dict[str, dict[str, tuple[str, str]]] = defaultdict(dict)
         for file, name, module, original in imports:
             self.imports[file][name] = (module, original)
+        self._opens: dict[str, list[tuple[str, int, int]]] = defaultdict(list)
+        for file, module, start, end in opens:
+            self._opens[file].append((module, start, end))
         self.files = {d.file for d in defs} | {r.file for r in refs} | set(self.imports)
         self._dirs: dict[str, list[str]] = defaultdict(list)
         for f in self.files:
@@ -283,6 +298,15 @@ class SymbolTable:
         self._refs_by_file: dict[str, list[RefRow]] | None = None
         self._type_names = {d.name for d in defs if d.kind in _TYPE_KINDS}
         self._go_reach: dict[tuple[str, str], bool] = {}
+        # OCaml functions by folder, modules and name; and, for `Lib.Foo.run`, by the name of the
+        # folder (after a None, which no folder is called).
+        self._ocaml_functions: dict[tuple[str | None, ...], list[DefRow]] = defaultdict(list)
+        for d in defs:
+            if d.kind == "function" and _language_family(d.file) == "ocaml":
+                folder, *modules = _ocaml_path(d.file, d.parent)
+                library = normalise(posixpath.basename(folder))
+                self._ocaml_functions[(folder, *modules, d.name)].append(d)
+                self._ocaml_functions[(None, library, *modules, d.name)].append(d)
 
     # --- lookups --------------------------------------------------------------------------------
 
@@ -413,6 +437,8 @@ class SymbolTable:
         return target
 
     def _resolve(self, ref: RefRow) -> DefRow | None:
+        if _language_family(ref.file) == "ocaml":
+            return self._ocaml_resolve(ref)
         family = _language_family(ref.file)
         candidates = _same_language(self.by_name.get(ref.name, []), ref.file)
         if family == "objc" and ref.qualifier:
@@ -516,6 +542,39 @@ class SymbolTable:
         if family == "go":
             return None  # other packages only as `pkg.Name`
         return candidates[0] if len(candidates) == 1 else None
+
+    def _ocaml_resolve(self, ref: RefRow) -> DefRow | None:
+        """What `run x`, `Foo.run x` or `obj#run` reaches. A function is looked for in the modules
+        around the call, from the inside out, then in those open there, last one first. A file is
+        a module, in one named after its folder."""
+        around = self.enclosing(ref.file, ref.line)
+        inside = around.qualified_name if around else ""
+        if ref.qualifier and not ref.qualifier[0].isupper():  # an object: only a method, if its
+            found = [  # class is the one around the call or is named like the object
+                d
+                for d in self.by_name.get(ref.name, [])
+                if d.kind == "method"
+                and _language_family(d.file) == "ocaml"
+                and (
+                    d.file == ref.file and inside.startswith(f"{d.parent}.")
+                    if ref.qualifier == "self"
+                    else normalise(d.parent.rpartition(".")[2]) == normalise(ref.qualifier)
+                )
+            ]
+            return found[0] if len(found) == 1 else None
+        here = _ocaml_path(ref.file, inside)
+        opens = reversed(self._opens.get(ref.file, []))
+        opened = ["", *(module for module, start, end in opens if start <= ref.line <= end)]
+        for module in opened:
+            path = [normalise(m) for m in f"{module}.{ref.qualifier}".split(".") if m]
+            places: list[list[str | None]] = [[*here[:n]] for n in range(len(here), 0, -1)]
+            places.append([None])
+            for place in places:
+                functions = self._ocaml_functions.get((*place, *path, ref.name))
+                if functions:
+                    functions = first_overloads(functions)
+                    return functions[0] if len(functions) == 1 else None
+        return None
 
     def _go_reaches(self, from_file: str, def_file: str) -> bool:
         """Whether Go code in ``from_file`` can call a method defined in ``def_file`` on some
@@ -754,6 +813,7 @@ _LANGUAGE_FAMILIES = {
     ".php": "php",
     ".cs": "csharp",
     ".swift": "swift",
+    **dict.fromkeys((".ml", ".mli"), "ocaml"),
     ".m": "objc",
     ".sql": "sql",
     ".dart": "dart",
@@ -802,6 +862,12 @@ def _object_of_type(qualifier: str, d: DefRow) -> bool:
         segments = {posixpath.splitext(part)[0] for part in d.file.split("/")}
         return before in segments
     return True
+
+
+def _ocaml_path(file: str, inside: str) -> list[str]:
+    """Where OCaml code is: its folder, the module its file is, and the modules inside that."""
+    folder, name = posixpath.split(posixpath.splitext(file)[0])
+    return [folder, normalise(name), *(normalise(m) for m in inside.split(".") if m)]
 
 
 def _language_family(path: str) -> str | None:

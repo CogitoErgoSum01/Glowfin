@@ -105,9 +105,7 @@ def test_objective_c_calls_c_functions_and_selector_lookup_uses_first_part() -> 
     )
 
     assert _resolved(table, table.refs[0]) == "helpers.c:make_worker"
-    assert [d.qualified_name for d in table.lookup("doThing")] == [
-        "Worker.doThing:withCount:"
-    ]
+    assert [d.qualified_name for d in table.lookup("doThing")] == ["Worker.doThing:withCount:"]
 
 
 def test_objective_c_receiver_does_not_resolve_to_a_c_function() -> None:
@@ -569,6 +567,72 @@ def test_python_imports_re_exports_fixtures_and_attributes() -> None:
     assert calls[("src/flask/ctx.py", "self", "push")] == "src/flask/ctx.py:Stack.push"
 
 
+def _ocaml_calls(tmp_path: Path, files: dict[str, str]) -> dict[str, list[str]]:
+    """What each definition of ``files`` calls, as qualified names."""
+    parser, chunker = TreeSitterParser(), SemanticChunker(merge_tokens=0, min_tokens=1)
+    store = SymbolStore("ocaml", tmp_path)
+    parsed = [parser.parse_file(path, source, "ocaml") for path, source in files.items()]
+    store.replace_files([file_symbols(p, chunker.chunk_file(p)) for p in parsed])
+    table = store.load()
+    return {d.name: [c.qualified_name for _, c in table.calls_in(d)] for d in table.defs}
+
+
+def test_ocaml_calls_resolve_through_modules(tmp_path: Path) -> None:
+    files = {
+        "lib/files.ml": "let save x = x\nmodule Sub = struct let deep x = save x end\n",
+        "lib/list.ml": "type map = int\nlet map f x = f x\nlet twice x = map x\n",
+        "lib/use.ml": "open Files\nlet opened x = save x\nlet nested x = Files.Sub.deep x\n",
+        "bin/main.ml": (
+            "let library x = Lib.Files.save x\n"
+            "let unopened x = save x\n"
+            "let standard x = List.map x\n"  # not lib/list.ml
+            "let other x = Base.Files.save x\n"  # another project's
+        ),
+    }
+    calls = _ocaml_calls(tmp_path, files)
+    assert calls["deep"] == calls["opened"] == calls["library"] == ["save"]
+    assert calls["nested"] == ["Sub.deep"]
+    assert calls["twice"] == ["map"]  # the function, not the type
+    assert calls["unopened"] == calls["standard"] == calls["other"] == []
+
+
+def test_ocaml_opens_only_count_where_they_are_in_effect(tmp_path: Path) -> None:
+    files = {
+        "lib/files.ml": "let save x = x\n",
+        "lib/main.ml": (
+            "let before x = save x\n"
+            "let local x = let open Files in save x\n"
+            "let short x = Files.(save x)\n"
+            "module M = struct\n  open Files\n  let inside x = save x\nend\n"
+            "module I = struct\n  include Files\n  let included x = save x\nend\n"
+            "module F (Files : S) = struct\n  open Files\n  let functor_ x = save x\nend\n"
+            "let after x = save x\n"
+        ),
+    }
+    calls = _ocaml_calls(tmp_path, files)
+    assert calls["local"] == calls["short"] == calls["inside"] == calls["included"] == ["save"]
+    assert calls["before"] == calls["functor_"] == calls["after"] == []
+
+
+def test_ocaml_method_calls_only_reach_methods_of_a_known_class(tmp_path: Path) -> None:
+    files = {
+        "lib/store.ml": "let load x = x\nclass store = object method load x = x end\n",
+        "lib/main.ml": (
+            "let run x = x\n"
+            "class c = object (me)\n"
+            "  method go x = me#step x\n"
+            "  method step x = me#run x\n"  # inherited, not the function
+            "end\n"
+            "let named store = store#load 1\n"
+            "let unknown x = x#load 1\n"
+        ),
+    }
+    calls = _ocaml_calls(tmp_path, files)
+    assert calls["go"] == ["c.step"]
+    assert calls["named"] == ["store.load"]
+    assert calls["step"] == calls["unknown"] == []
+
+
 def test_dart_import_resolution() -> None:
     defs = [
         DefRow("pubspec.yaml", "name", "", "key", 1, 1, None),
@@ -595,6 +659,7 @@ def test_dart_import_resolution() -> None:
     assert "foo" in table.imports["lib/src/main.dart"]
     assert "bar" not in table.imports["lib/src/main.dart"]
 
+
 def test_dart_package_import_matches_package_name() -> None:
     table = SymbolTable(
         defs=[
@@ -606,7 +671,12 @@ def test_dart_package_import_matches_package_name() -> None:
             RefRow("packages/alpha/lib/main.dart", "c3", "helper", "", 2),
         ],
         imports=[
-            ("packages/alpha/lib/main.dart", "package:alpha/src/utils.dart", "package:alpha/src/utils.dart", ""),
+            (
+                "packages/alpha/lib/main.dart",
+                "package:alpha/src/utils.dart",
+                "package:alpha/src/utils.dart",
+                "",
+            ),
         ],
     )
     assert table.module_files("package:alpha/src/utils.dart", "packages/alpha/lib/main.dart") == [

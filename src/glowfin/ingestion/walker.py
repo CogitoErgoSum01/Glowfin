@@ -62,6 +62,8 @@ EXTENSION_LANGUAGES: dict[str, str] = {
     ".sh": "bash",
     ".bash": "bash",
     ".zsh": "bash",
+    ".ml": "ocaml",
+    ".mli": "ocaml",
     ".sql": "sql",
     ".dart": "dart",
 }

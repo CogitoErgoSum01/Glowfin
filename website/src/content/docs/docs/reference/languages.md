@@ -29,6 +29,7 @@ extensions are skipped.
 | Swift | `swift` | `.swift` |
 | Objective-C | `objc` | `.m` |
 | Bash | `bash` | `.sh`, `.bash`, `.zsh` |
+| OCaml | `ocaml` | `.ml`, `.mli` |
 | SQL | `sql` | `.sql` |
 | Dart | `dart` | `.dart` |
 
