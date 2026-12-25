@@ -17,6 +17,17 @@ from glowfin.utils.links import Forge, editor_url, forge_kind, permalink, web_ur
         ("https://github.com/owner/repo.git", "https://github.com/owner/repo"),
         ("https://user:token@gitlab.com/group/sub/repo", "https://gitlab.com/group/sub/repo"),
         ("ssh://git@bitbucket.org:22/team/repo.git", "https://bitbucket.org/team/repo"),
+        # Self-hosted http(s) remotes keep their scheme and port, as the
+        # web UI is served there; ssh/git ports are not web ports.
+        ("https://git.corp.com:8443/team/repo.git", "https://git.corp.com:8443/team/repo"),
+        ("http://gitea.local:3000/me/repo.git", "http://gitea.local:3000/me/repo"),
+        ("http://gitea.local/me/repo.git", "http://gitea.local/me/repo"),
+        (
+            "https://user:token@git.corp.com:8443/team/repo.git",
+            "https://git.corp.com:8443/team/repo",
+        ),
+        ("ssh://git@git.corp.com:2222/team/repo.git", "https://git.corp.com/team/repo"),
+        ("git://git.corp.com:9418/team/repo.git", "https://git.corp.com/team/repo"),
         ("/srv/git/repo.git", None),
         ("", None),
     ],
@@ -44,6 +55,7 @@ def test_permalinks_per_forge() -> None:
         ("https://codeberg.org/o/r", "gitea"),
         ("https://gitea.com/o/r", "gitea"),
         ("https://forgejo.example.org/o/r", "gitea"),
+        ("http://gitea.local:3000/me/repo", "gitea"),
         ("https://git.example.org/o/r", "other"),
         # Only the host counts, not the owner or the repository's name.
         ("https://github.com/go-gitea/gitea", "github"),

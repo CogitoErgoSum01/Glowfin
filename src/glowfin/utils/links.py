@@ -29,15 +29,18 @@ class Forge:
 
 
 def web_url_from_remote(remote: str) -> str | None:
-    """The browsable https URL for a git remote URL, or ``None`` if it isn't a web host."""
+    """The browsable web URL for a git remote URL, or ``None`` if it isn't a web host."""
     remote = remote.strip()
     if not remote:
         return None
+    scheme = "https"
     if remote.startswith(("https://", "http://", "ssh://", "git://")):
-        rest = remote.split("://", 1)[1]
+        scheme, rest = remote.split("://", 1)
         host_path = rest.split("@", 1)[-1]  # drop user[:token]@
         host, _, path = host_path.partition("/")
-        host = host.split(":", 1)[0]  # drop :port (ssh ports aren't the web port)
+        if scheme in ("ssh", "git"):
+            host = host.split(":", 1)[0]  # drop :port (ssh ports aren't the web port)
+            scheme = "https"
     else:
         match = _SCP_RE.match(remote)
         if not match:
@@ -46,7 +49,7 @@ def web_url_from_remote(remote: str) -> str | None:
     path = path.strip("/").removesuffix(".git")
     if not host or not path or "." not in host:
         return None
-    return f"https://{host}/{path}"
+    return f"{scheme}://{host}/{path}"
 
 
 def forge_kind(web_url: str) -> str:
